@@ -11,8 +11,8 @@ import { eq } from "drizzle-orm";
 import { getSessionUser } from "@/lib/auth/session";
 import { getDb } from "@/lib/db/client";
 import { profiles } from "@/lib/db/schema";
+import { SIGNATURE_BYTES, detectFileType } from "@/lib/kyc/file-signature";
 
-const VALID_TYPES = ["image/jpeg", "image/png", "image/webp", "application/pdf"];
 const MAX_BYTES = 10 * 1024 * 1024; // 10 MB
 
 export async function uploadKYCDocument(formData: FormData): Promise<{
@@ -34,14 +34,35 @@ export async function uploadKYCDocument(formData: FormData): Promise<{
     if (!file) {
       return { success: false, error: "No file provided" };
     }
-    if (!VALID_TYPES.includes(file.type)) {
+    if (file.size > MAX_BYTES) {
+      return { success: false, error: "File too large. Maximum 10MB allowed." };
+    }
+
+    // `file.type` is client-supplied (it comes from the file extension on the
+    // uploader's machine), so it can never be trusted on its own. Read the
+    // header bytes and decide the type — and therefore the stored extension —
+    // from the actual content.
+    let header: Uint8Array;
+    try {
+      header = new Uint8Array(await file.slice(0, SIGNATURE_BYTES).arrayBuffer());
+    } catch {
+      return { success: false, error: "Could not read the uploaded file." };
+    }
+
+    const detected = detectFileType(header);
+    if (!detected) {
       return {
         success: false,
         error: "Invalid file type. Please upload JPG, PNG, WebP, or PDF.",
       };
     }
-    if (file.size > MAX_BYTES) {
-      return { success: false, error: "File too large. Maximum 10MB allowed." };
+    // A mismatch means the declared type was spoofed (e.g. an HTML or SVG
+    // payload renamed to .png): reject rather than silently re-labelling.
+    if (file.type && file.type !== detected.mime) {
+      return {
+        success: false,
+        error: "File content does not match its declared type.",
+      };
     }
 
     if (!process.env.BLOB_READ_WRITE_TOKEN) {
@@ -51,14 +72,15 @@ export async function uploadKYCDocument(formData: FormData): Promise<{
       };
     }
 
-    // Object key: kyc/{userId}/government_id_{timestamp}_{random}.{ext}
-    const ext = file.name.includes(".") ? file.name.split(".").pop() : undefined;
-    const filename = `government_id_${Date.now()}_${Math.random().toString(36).substring(7)}${ext ? `.${ext}` : ""}`;
-    const filepath = `kyc/${user.id}/${filename}`;
+    // Object key: kyc/{userId}/government_id_{uuid}.{ext}
+    // The extension and content type both come from the validated header, and the
+    // key uses a CSPRNG UUID — `Math.random()` is predictable and is not a
+    // suitable source for storage keys.
+    const filepath = `kyc/${user.id}/government_id_${crypto.randomUUID()}.${detected.ext}`;
 
     const blob = await put(filepath, file, {
       access: "private",
-      contentType: file.type,
+      contentType: detected.mime,
       addRandomSuffix: false,
     });
 
